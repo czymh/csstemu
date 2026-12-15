@@ -6,6 +6,8 @@ Welcome to CSST Emulator's documentation!
       :height: 50 px
 
 
+:doc:`Cite CSST Emulator — papers and BibTeX <citation>`
+
 **CSST Emulator** is a cosmological emulator for Chinese Space Station Survey Telescope (**CSST**) optical survey.
 This is a pure Python package that provides a simple and intuitive API for predicting the commonly used statistics, 
 e.g., matter power spectrum and halo mass function.
@@ -57,6 +59,7 @@ Contents
    :maxdepth: 2
    :caption: Emulator
 
+   citation
    install 
    pklin
    pkmm

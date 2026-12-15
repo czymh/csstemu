@@ -1,5 +1,7 @@
 ## China Space Station Telescope (CSST) Emulator
 
+**[Cite CSST Emulator — papers and BibTeX](docs/source/citation.rst)**
+
 A python package for CSST cosmological emulator.
 Pretrained neural networks and Gaussian processes run with NumPy and SciPy.
 CAMB is optional for solver calls and out-of-domain fallback.
