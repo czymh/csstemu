@@ -136,6 +136,10 @@ class Xihh_gp(Xihhbase_gp):
         return self._xihh_interp
      
     def get_xihh(self, r, z, lgden1, lgden2):
+        raw = self._raw_xihh(r, z, lgden1, lgden2)
+        return self.apply_exclusion(raw, r)
+
+    def _raw_xihh(self, r, z, lgden1, lgden2):
         '''
         Get the halo-halo correlation function Xihh at radius r [Mpc/h], redshift z,
         '''
@@ -169,9 +173,12 @@ class Xihh_gp(Xihhbase_gp):
 
         # 调整维度顺序为 (n1, n2, nz, nr)
         out = out_grid.transpose(1, 2, 0, 3)
-        # r is increasing along axis -1, once out < -0.1, set that and all smaller r to -1
-        trigger = (out < -0.1) * (r < 10.0)[None,None,None,:] # Mpc/h  # boolean array
-        # Use reverse cumulative OR: flip, cumsum > 0, flip back
-        mask = np.flip(np.cumsum(np.flip(trigger, axis=-1), axis=-1) > 0, axis=-1)
+        return out
+
+    @staticmethod
+    def apply_exclusion(out, r):
+        """Apply halo exclusion in place along increasing comoving r [Mpc/h]."""
+        trigger = (out < -0.1) & (np.atleast_1d(r) < 10.)
+        mask = np.logical_or.accumulate(trigger[..., ::-1], axis=-1)[..., ::-1]
         out[mask] = -1
-        return out   # 形状 (n1, n2, nz, nr)，即使 n1=n2=1 也保留这两个维度
+        return out

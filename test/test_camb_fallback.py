@@ -15,10 +15,10 @@ print('PASS')
 
 # Test 2: Out-of-bounds parameters - fallback triggered
 print()
-print('=== Test 2: Out-of-bounds Omegac=0.45 - fallback ===')
+print('=== Test 2: Out-of-bounds H0=92 - fallback ===')
 with warnings.catch_warnings(record=True) as w:
     warnings.simplefilter('always')
-    emu.set_cosmos(Omegab=0.049, Omegac=0.45, H0=67.66, As=2.0e-9)
+    emu.set_cosmos(Omegab=0.049, Omegac=0.25, H0=92.0, As=2.0e-9)
     if w:
         print('Warning: {}'.format(w[0].message))
 assert emu._fallback_mode == True, 'fallback_mode should be True'
@@ -64,7 +64,7 @@ print('PASS')
 print()
 print('=== Test 7: fallback_to_camb=False ===')
 try:
-    emu.set_cosmos(Omegab=0.049, Omegac=0.45, H0=67.66, As=2.0e-9,
+    emu.set_cosmos(Omegab=0.049, Omegac=0.25, H0=92.0, As=2.0e-9,
                    fallback_to_camb=False)
     print('ERROR: Should have raised ValueError')
     assert False, 'should have raised'
@@ -95,7 +95,7 @@ print()
 print('=== Test 10: sigma8=0.8 with out-of-bounds via sigma8type=CAMB ===')
 with warnings.catch_warnings(record=True) as w:
     warnings.simplefilter('always')
-    emu.set_cosmos(Omegab=0.049, Omegac=0.45, H0=67.66, sigma8=0.8,
+    emu.set_cosmos(Omegab=0.049, Omegac=0.25, H0=92.0, sigma8=0.8,
                    sigma8type='CAMB')
 assert emu._fallback_mode == True, 'should be in fallback'
 print('PASS')
@@ -106,7 +106,7 @@ _types = []
 _raw_s8 = emu.get_sigma8
 emu.get_sigma8 = lambda *a, **kw: (
     _types.append(kw.get('type', a[0] if a else 'Emulator')), _raw_s8(*a, **kw))[1]
-emu.set_cosmos(Omegab=0.049, Omegac=0.45, H0=67.66, sigma8=0.81)
+emu.set_cosmos(Omegab=0.049, Omegac=0.25, H0=92.0, sigma8=0.81)
 emu.get_sigma8 = _raw_s8
 assert emu._fallback_mode == True, 'should be in fallback'
 assert len(_types) > 0, 'the sigma8 iteration never ran'
@@ -117,12 +117,12 @@ print('sigma8 types used inside the iteration: {}'.format(_types))
 print('PASS')
 
 print()
-print('=== Test 12: sigma8 target whose As lands outside [1.7, 2.5] ===')
+print('=== Test 12: sigma8 targets and the wide As bound ===')
 for _s8 in (0.70, 0.95):
     emu.set_cosmos(Omegab=0.0486, Omegac=0.2604, H0=68.98, ns=0.9665,
                    sigma8=_s8, w=-1.0, wa=0.0, mnu=0.06)
     _A = emu.cosmologies[0][4]
-    _out = not (1.7 <= _A <= 2.5)
+    _out = not (0.5 <= _A <= 5.0)
     assert emu._fallback_mode == _out, 'fallback flag disagrees with the A bound'
     assert abs(emu.get_sigma8() - _s8) < 1e-4, 'sigma8=%.3f did not converge' % _s8
     print('sigma8=%.2f -> As*1e9=%.6f fallback=%s err=%.2e'

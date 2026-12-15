@@ -1,6 +1,26 @@
 Matter Power Spectrum
 =====================
 
+Choosing a spectrum in 2.3.0
+----------------------------
+
+Use ``get_pkhalofit`` or ``get_pkHMCODE2020`` for the wide-domain CAMB
+emulations. For simulation-calibrated spectra, use ``get_pknl`` with
+``nltype='halofit'`` or ``nltype='hmcode2020'``. Each correction was
+refitted to its own single-massive-neutrino cb baseline. Set ``Pcb=True``
+for cold dark matter plus baryons or ``False`` for total matter.
+
+The wide domain covers Omega_b 0.03–0.07, Omega_cb 0.10–0.90,
+H0 55–91 km/s/Mpc, ns 0.87–1.07, 10^9 As 0.5–5, w0 −2–1,
+wa −3–3 and total neutrino mass 0–0.6 eV, with w0 + wa <= −0.1.
+Masses between 0 and 0.06 eV are interpolated across a training gap.
+Check this interval with CAMB when it matters for your analysis.
+
+Outside the :ref:`simulation domain <cosmology-table>`, ``get_pknl``
+falls back to CAMB without the simulation correction. The baseline
+methods use CAMB outside the wide domain. Install CAMB for fallback
+or pass ``fallback_to_camb=False`` to ``set_cosmos`` to reject such requests.
+
 Quick Usage
 -----------
 
@@ -8,6 +28,7 @@ To use the package, you need add the code directory to your Python path:
 
 .. code-block:: python
 
+   import numpy as np
    from CEmulator.Emulator import Pkmm_CEmulator
 
 Firstly, you need to create an object of the class :py:class:`CEmulator`:
@@ -37,7 +58,7 @@ Then set the cosmologies you want to use:
                       ns=n_s, As=A_s, w=w0, 
                       wa=wa, mnu=m_nu)
 
-All these variables can be float numbers or arrays.
+Pass scalar parameters for one cosmology. Use Omegac = Omegacb - Omegab.
 Finally, you can predict the :py:class:`cb` matter power spectrum:
 
 .. code-block:: python
@@ -100,12 +121,12 @@ Then compare the results:
    :width: 75%
 
 For further usage, please refer to the `API documentation <api.html>`_.
-You can also get more examples from the `example notebooks <https://github.com/czymh/csstemu/blob/master/test/test-pkmm.ipynb>`_.
+You can also get more examples from the `example notebooks <https://github.com/czymh/csstemu/blob/master/examples/pkmm.ipynb>`_.
 
 Notebook Example
 ----------------
 
-Here, we show some examples to use the :py:class:`Pkmm_CEmulator` class in the `Jupyter notebook <https://github.com/czymh/csstemu/blob/master/test/test-pkmm.ipynb>`_.
+Here, we show some examples to use the :py:class:`Pkmm_CEmulator` class in the `Jupyter notebook <https://github.com/czymh/csstemu/blob/master/examples/pkmm.ipynb>`_.
 
 .. toctree::
    :maxdepth: 1
@@ -116,7 +137,11 @@ Here, we show some examples to use the :py:class:`Pkmm_CEmulator` class in the `
 Accuracy
 --------
 
-The Leave-One-Out accuracy of the emulator arcross the whole :ref:`cosmology-table` is shown as followed:
+For 2.3.0 the maximum pointwise standard deviation of the fractional
+residual across the 129 training simulations is 0.2292% for Halofit and
+0.1576% for HMCode2020 (N1 cb, 12 redshifts, native grid up to 10 h/Mpc).
+These are in-sample diagnostics. The historical leave-one-out figure
+below predates the 2.3.0 calibration.
 
 .. image:: ./pic/LeaveOneOutError-Bk-hmcode2020-N129.png
    :alt: Leave-One-Out accuracy for cb matter power spectrum

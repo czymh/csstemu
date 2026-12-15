@@ -576,8 +576,8 @@ class GalaxyStatsCalculator:
     def _compute_pkhm_on_grid(self, z, k, M_arr, xi_hm=None):
         """Internal: compute P_hm(k|M) on a fixed grid via finite differencing.
 
-        When the xi_hm grid for the same redshifts is supplied it is transformed
-        with FFTLog, which is more accurate on small scales than re-differencing.
+        For a supplied xi_hm grid, add the linear bias term analytically
+        and transform only the short-range residual with padded FFTLog.
         Returns (n_z, n_mass, n_k).
         """
         z_key = np.atleast_1d(z)
@@ -585,19 +585,27 @@ class GalaxyStatsCalculator:
         n_z = len(z_key)
         n_k = len(k_key)
         result = np.zeros((n_z, len(M_arr), n_k))
+        if xi_hm is not None:
+            r = self.fftbase.r
+            n = len(r)
+            # Keep the original log spacing and separate periodic FFTLog images.
+            padded_r = r[0] * np.exp(np.log(r[1] / r[0]) * np.arange(-n, 3*n))
+            logk = np.log(k_key)
+            mass_nodes = self._get_mass_nodes(z_key)
+            bias_nodes = self._get_cached_bias_nodes(z_key)
+            xi_mm = np.atleast_2d(self._get_xi_mm(z_key, r))
+            linear = self.hmf.get_pklin(z_key, k_key, Pcb=True)
         for iz in range(n_z):
             try:
                 if xi_hm is not None:
-                    # FFTLog path: more accurate on small scales
-                    r = self.fftbase.r
-                    G = len(M_arr)
-                    for i in range(G):
-                        xi_1d = xi_hm[iz, i, :]  # nr
-                        k_out, P_hm_gp = xi2P(r, xi_1d, l=0, ext=0)
-                        interp_pk = interp1d(np.log(k_out), np.real(P_hm_gp),
-                                             kind='linear', bounds_error=False,
-                                             fill_value='extrapolate')
-                        result[iz, i, :] = interp_pk(np.log(k_key))
+                    # Match the bias interpolation used to blend xi_hm into xi_mm.
+                    bias = interp1d(np.log(mass_nodes[iz]), bias_nodes[iz],
+                                    fill_value='extrapolate')(np.log(M_arr))[:, None]
+                    residual = xi_hm[iz] - bias * xi_mm[iz]
+                    result[iz] = bias * linear[iz]
+                    for i, row in enumerate(np.pad(residual, ((0, 0), (n, 2*n)))):
+                        k_out, power = xi2P(padded_r, row, l=0, ext=0)
+                        result[iz, i] += np.interp(logk, np.log(k_out), power.real)
                 else:
                     # GP finite-differencing fallback
                     mass_nodes = self._get_mass_nodes(z_key)
@@ -670,19 +678,19 @@ class GalaxyStatsCalculator:
             den_p = 10.0 ** lgden_p
             den_m = 10.0 ** lgden_m
             xi_gp = np.zeros((G, G, n_r))
-            if hasattr(self.xihh, 'Xihh') and hasattr(self.xihh.Xihh, 'get_xihh'):
-                xipp = self.xihh.Xihh.get_xihh(
-                    z=z_key[iz], r=r_key, lgden1=lgden_p[valid], lgden2=lgden_p[valid])[:, :, 0]
-                ximm = self.xihh.Xihh.get_xihh(
-                    z=z_key[iz], r=r_key, lgden1=lgden_m[valid], lgden2=lgden_m[valid])[:, :, 0]
-                xipm = self.xihh.Xihh.get_xihh(
-                    z=z_key[iz], r=r_key, lgden1=lgden_p[valid], lgden2=lgden_m[valid])[:, :, 0]
-                ximp = self.xihh.Xihh.get_xihh(
-                    z=z_key[iz], r=r_key, lgden1=lgden_m[valid], lgden2=lgden_p[valid])[:, :, 0]
-                dpp = den_p[valid, None] * den_p[None, valid]
-                dmm = den_m[valid, None] * den_m[None, valid]
-                dpm = den_p[valid, None] * den_m[None, valid]
-                dmp = den_m[valid, None] * den_p[None, valid]
+            if hasattr(self.xihh, 'Xihh') and hasattr(self.xihh.Xihh, '_raw_xihh'):
+                xipp = self.xihh.Xihh._raw_xihh(
+                    z=z_key[iz], r=r_key, lgden1=lgden_p, lgden2=lgden_p)[:, :, 0]
+                ximm = self.xihh.Xihh._raw_xihh(
+                    z=z_key[iz], r=r_key, lgden1=lgden_m, lgden2=lgden_m)[:, :, 0]
+                xipm = self.xihh.Xihh._raw_xihh(
+                    z=z_key[iz], r=r_key, lgden1=lgden_p, lgden2=lgden_m)[:, :, 0]
+                ximp = self.xihh.Xihh._raw_xihh(
+                    z=z_key[iz], r=r_key, lgden1=lgden_m, lgden2=lgden_p)[:, :, 0]
+                dpp = den_p[:, None] * den_p[None, :]
+                dmm = den_m[:, None] * den_m[None, :]
+                dpm = den_p[:, None] * den_m[None, :]
+                dmp = den_m[:, None] * den_p[None, :]
                 numer = (xipp * dpp[:, :, None] + ximm * dmm[:, :, None]
                       - xipm * dpm[:, :, None] - ximp * dmp[:, :, None])
                 denom = dpp + dmm - dpm - dmp
@@ -702,11 +710,14 @@ class GalaxyStatsCalculator:
                 )[:, :, 0, :]
            
             ### we should be careful when change the interpolation 
-            interp = RegularGridInterpolator((np.log(mass_nodes[iz][valid]), np.log(mass_nodes[iz][valid]), np.log(r_key)),
+            nodes = mass_nodes[iz][valid[::-1]] if hasattr(getattr(self.xihh, 'Xihh', None), '_raw_xihh') else M_arr
+            interp = RegularGridInterpolator((np.log(nodes), np.log(nodes), np.log(r_key)),
                                              xi_gp, bounds_error=False, fill_value=None, method='linear')
             L1, L2, L3 = np.meshgrid(np.log(M_arr), np.log(M_arr), np.log(r_key), indexing='ij')
             points = np.stack([L1.flatten(), L2.flatten(), L3.flatten()], axis=-1)
             xi_gp = interp(points).reshape(len(M_arr), len(M_arr), len(r_key))
+            if hasattr(getattr(self.xihh, 'Xihh', None), '_raw_xihh'):
+                self.xihh.Xihh.apply_exclusion(xi_gp, r_key)
             w = np.exp(-(r_key / self.rswitch) ** 4)[None,None,:]
             result[iz] = xi_gp * w + xi_tree * (1.0 - w)
         return result  # (n_z, len(M), len(M), n_r)
@@ -766,16 +777,19 @@ class GalaxyStatsCalculator:
         z = float(z)
         if z in self._z_slabs['xihm']:
             return
+        # Publish a snapshot only when all transforms succeed, so failures can be retried.
+        slabs = {}
         if self.xihm is not None:
             xi_hm_slab = self._compute_xi_hm_on_grid(
                 np.array([z]), self.fftbase.r, self.M_grid)
-            self._z_slabs['xihm'][z] = xi_hm_slab[0]
-            self._z_slabs['pkhm'][z] = self._compute_pkhm_on_grid(
+            slabs['xihm'] = xi_hm_slab[0]
+            slabs['pkhm'] = self._compute_pkhm_on_grid(
                 np.array([z]), self.fftbase.k, self.M_grid, xi_hm=xi_hm_slab)[0]
         if self.xihh is not None:
-            slab = self._compute_xihh_on_grid(np.array([z]), self.fftbase.r)[0]
-            self._z_slabs['xihh'][z] = slab
-            self._z_slabs['phh'][z]  = self._compute_phh_slab(z, slab)
+            slabs['xihh'] = self._compute_xihh_on_grid(np.array([z]), self.fftbase.r)[0]
+            slabs['phh'] = self._compute_phh_slab(z, slabs['xihh'])
+        for kind, values in slabs.items():
+            self._z_slabs[kind][z] = values
         self._xi_hm_interpolator = None
         self._pkhm_interpolator  = None
         self._xi_hh_interpolator = None
@@ -1589,8 +1603,9 @@ class GalaxyStatsCalculator:
         rho_m0 = self.Omegacb * rho_crit_0
         factor = rho_m0 / 1e12
 
+        # Zero-pad all Pgm transforms: oscillating endpoints give unstable power-law tails.
         def _transform(Pk):
-            r_out, ds_kernel = pk2dwp(k, Pk, lowring=True, ext=3,
+            r_out, ds_kernel = pk2dwp(k, Pk, lowring=True, ext=1,
                                        range=(k[0]*0.3, k[-1]*5.0))
             ds = factor * ds_kernel
             interp = interp1d(np.log(r_out), ds, kind='linear',
@@ -1625,7 +1640,7 @@ class GalaxyStatsCalculator:
         """
         k = self.fftbase.k
         Pgm = self.compute_Pgm(k, z, hod_model, **hod_params)
-        r_out, xi_out = pk2xi(k, Pgm, lowring=True, ext=3,
+        r_out, xi_out = pk2xi(k, Pgm, lowring=True, ext=1,
                                range=(k[0]*0.3, k[-1]*5.0))
         interp = interp1d(np.log(r_out), np.real(xi_out), kind='linear',
                           bounds_error=False, fill_value=0.0)
@@ -1659,7 +1674,7 @@ class GalaxyStatsCalculator:
         """
         k = self.fftbase.k
         Pgm = self.compute_Pgm(k, z, hod_model, **hod_params)
-        r_out, wgp_out = pk2wp(k, Pgm, lowring=True, ext=3,
+        r_out, wgp_out = pk2wp(k, Pgm, lowring=True, ext=1,
                                 range=(k[0]*0.3, k[-1]*5.0))
         interp = interp1d(np.log(r_out), wgp_out, kind='linear',
                           bounds_error=False, fill_value=0.0)
@@ -1816,7 +1831,7 @@ class GalaxyStatsCalculator:
         """
         k = self.fftbase.k
         Pgm = self.compute_Pgm(k, z, hod_model, **hod_params)
-        r_out, ds_kernel = pk2dwp(k, Pgm, lowring=True, ext=3,
+        r_out, ds_kernel = pk2dwp(k, Pgm, lowring=True, ext=1,
                                    range=(k[0]*0.3, k[-1]*5.0))
 
         # ΔΣ(R) = ρ̄_m × kernel [h Msun / Mpc²] → convert to h Msun / pc²
@@ -1857,6 +1872,9 @@ def compute_projected_correlation(rp, r, xi, pimax=100.0, n_pi=1000):
         Maximum integration limit along line of sight in Mpc/h
     n_pi : int, default=1000
         Number of integration points along the LOS.
+        A uniform grid has spacing approximately pimax / (n_pi - 1).
+        At small rp or large pimax, check convergence by increasing n_pi
+        while holding pimax and the input xi fixed.
         Higher values improve accuracy at the cost of speed.
 
     Returns

@@ -118,10 +118,11 @@ def test_p_hm_dist_emu_matches_ref_formula():
     p_hm = sp.compute_p_hm_dist_emu(k, r, xi_hm, R200)
     p_hm_ref = _dark_emulator_p_hm_dist(k, r, xi_hm, R200, rho_m)
 
-    # csstemu clamps k < 0.1 to 1.0 to suppress FFTLog ringing,
-    # while the reference does not — restrict comparison to k ≥ 0.1.
-    ok = k >= 0.1
-    np.testing.assert_allclose(p_hm[ok], p_hm_ref[ok], rtol=1e-12)
+    # The low-k normalization depends on halo radius.
+    low = k * R200 < 0.2
+    assert low.any() and (~low).any()
+    np.testing.assert_array_equal(p_hm[low], np.ones_like(k[low]))
+    np.testing.assert_allclose(p_hm[~low], p_hm_ref[~low], rtol=1e-12)
     assert np.all(np.isfinite(p_hm)), "Non-finite values in p_hm_dist"
 
 

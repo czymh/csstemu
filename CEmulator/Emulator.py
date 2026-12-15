@@ -10,9 +10,9 @@ from scipy.interpolate import interp1d, RectBivariateSpline, RegularGridInterpol
 from scipy.interpolate import InterpolatedUnivariateSpline as ius
 from scipy.signal import savgol_filter
 from .cosmology import Cosmology
-from .emulator.Bkcb import Bkcb_halofit_gp, Bkcb_lin2hmcode_gp, Bkcb_hmcode2020_gp
-from .emulator.TkNuNncdm import Tkcblin_gp, Tkmmlin_gp, Tkcbhalofit_gp, Tkmmhalofit_gp, Tkcbhmcode2020_gp, Tkmmhmcode2020_gp
-from .emulator.PkLin import PkcbLin_gp, Pknn_cbLin_gp
+from .emulator.WideMatter import WideMatter, supports
+from .emulator.Bkcb import Bkcb_halofit_gp, Bkcb_hmcode2020_gp
+from .emulator.PkLin import Pknn_cbLin_gp
 from .emulator.HMF import HMFRockstarM200m_gp, HMFFoFM200m_gp, HMFFoFM200c_gp, HMFRockstarMvir_gp, HMFRockstarMvir_bound_gp
 from .emulator.Ximm import Ximm_cb_gp
 from .emulator.Xihh import Xihh_gp
@@ -27,6 +27,7 @@ class CBaseEmulator:
     '''
     The CSST Emulator class for various statistics.
     '''
+    _wide_domain = False
     param_names  = param_names
     param_limits = param_limits
     zlists       = zlists    
@@ -52,22 +53,17 @@ class CBaseEmulator:
         self._fallback_mode      = False
         self._fallback_warned    = False
         self._extrap_warned      = set()
+        self._wide_matter        = None
         self._pcalc_cache        = {}   # (kind, z) -> (kcalc, P(k)) for the sigma_R integral
         self._camb_results_cache = None
         self._camb_z_cache       = None
         self._cosmo_class_cache  = None
         self.Cosmo               = Cosmology(verbose=verbose, neutrino_mass_split=neutrino_mass_split)
-        self.Pkcblin             = PkcbLin_gp(verbose=verbose)
-        self.Pknn_cblin          = Pknn_cbLin_gp(verbose=verbose)
-        
-        if self.neutrino_mass_split == 'single':
-            if self.verbose: 
-                print('The neutrino mass is treated as a single massive component.')
-        elif self.neutrino_mass_split == 'degenerate':
-            self.Tkcblin         = Tkcblin_gp(verbose=verbose)
-            self.Tkmmlin         = Tkmmlin_gp(verbose=verbose)
-        else:
-            raise ValueError('The neutrino_mass_split = %s is not supported yet.'%self.neutrino_mass_split)
+        self._fallback_allowed = True
+        self._fallback_verbose = True
+        self._solver_cache = {}
+        if neutrino_mass_split not in ('single', 'degenerate'):
+            raise ValueError(f'Unsupported neutrino_mass_split {neutrino_mass_split!r}')
    
     def set_cosmos(self, Omegab=0.049, Omegac=0.26,
                    H0=67.66, As=None, sigma8=None,
@@ -102,40 +98,22 @@ class CBaseEmulator:
         cosmos['mnu']    = (mnu)
         cosmos['Omegam'] = Omegab + Omegac # Only CDM + baryon
         cosmos.pop('Omegac')
-        n_params = len(self.param_names)
-        ## Reset fallback state; will be set to True if any param is out of bounds
-        self._fallback_mode = False
-        ## check the parameter range / except As
-        if checkbound:
-            out_of_bounds = []
-            for ind, ikey in enumerate(self.param_names):
-                if ikey != 'A':
-                    if np.any(cosmos[ikey] > self.param_limits[ikey][1]):
-                        out_of_bounds.append((ikey, '>', self.param_limits[ikey][1]))
-                    elif np.any(cosmos[ikey] < self.param_limits[ikey][0]):
-                        out_of_bounds.append((ikey, '<', self.param_limits[ikey][0]))
-            if len(out_of_bounds) > 0:
+
+        def check_domain():
+            theta = np.array([cosmos[name] for name in self.param_names])
+            if self._wide_domain:
+                inside = supports(theta)
+            else:
+                inside = all(self.param_limits[name][0] <= cosmos[name] <= self.param_limits[name][1]
+                             for name in self.param_names)
+            if checkbound and not inside:
+                domain = 'wide matter' if self._wide_domain else 'simulation'
+                msg = f'Parameter out of range for {domain} emulator: {cosmos}'
                 if not fallback_to_camb:
-                    ikey, op, limit = out_of_bounds[0]
-                    raise ValueError(r'Parameter out of range %s = %.4f %s %f.'
-                                     % (ikey, cosmos[ikey], op, limit))
-                else:
-                    try:
-                        import camb
-                    except ImportError:
-                        raise ImportError(
-                            'CAMB is not installed, which is required for '
-                            'fallback mode. Install with: pip install camb')
-                    if fallback_verbose:
-                        msg = ('Parameters out of emulator design range, '
-                               'falling back to CAMB:\n')
-                        for ikey, op, limit in out_of_bounds:
-                            msg += '  %s = %.4f (allowed: [%.4f, %.4f])\n' % (
-                                ikey, cosmos[ikey],
-                                self.param_limits[ikey][0],
-                                self.param_limits[ikey][1])
-                        self._warn_fallback(msg)
-                    self._fallback_mode = True
+                    raise ValueError(msg)
+                if fallback_verbose:
+                    self._warn_fallback(msg + '; falling back to CAMB.')
+            return checkbound and not inside
 
         if As is not None:
             cosmos['A']      = (As*1e9)
@@ -147,31 +125,24 @@ class CBaseEmulator:
             As1e9    = 2.105
             abserr   = 1e-4
             maxiter  = 15
-            _fallback0 = self._fallback_mode
-            _Alo, _Ahi = self.param_limits['A']
             for _ in range(maxiter):
                 cosmos['A'] = As1e9
-                #use 'Emulator', 'CLASS' or 'CAMB' to get sigma8
+                fallback = check_domain()
+                self._fallback_allowed = fallback_to_camb
+                self._fallback_verbose = fallback_verbose
                 self.cosmologies = np.array([[cosmos['Omegab'], cosmos['Omegam'], cosmos['H0'], cosmos['ns'], \
                                               cosmos['A'], cosmos['w'], cosmos['wa'], cosmos['mnu']]]) 
                 ### set the cosmology class
                 self.Cosmo.set_cosmos(cosmos)
-                # _sync_cosmologies resets _fallback_mode; restore the decision
-                # made by the bounds check above. As drifts while iterating, so
-                # re-test it every step instead of extrapolating the emulator.
                 self._sync_cosmologies()
-                self._fallback_mode = _fallback0 or (
-                    checkbound and not (_Alo <= As1e9 <= _Ahi))
+                self._fallback_mode = fallback
 
-                # If in fallback mode and sigma8type is 'Emulator', use CAMB instead
-                _stype = sigma8type
-                if self._fallback_mode and sigma8type == 'Emulator':
-                    _stype = 'CAMB'
-                sigma8_g = self.get_sigma8(type=_stype)
+                solver = 'CAMB' if fallback and sigma8type == 'Emulator' else sigma8type
+                sigma8_g = self.get_sigma8(type=solver)
                 if not np.isfinite(sigma8_g) or sigma8_g <= 0:
                     raise CEmulatorFallbackError(
                         'sigma8 -> As iteration got sigma8(%s) = %s at A*1e9 = %.6f, '
-                        'cannot continue.' % (_stype, sigma8_g, As1e9))
+                        'cannot continue.' % (solver, sigma8_g, As1e9))
                 As1e9 = As1e9 * sigma8*sigma8/sigma8_g/sigma8_g
                 if np.abs(sigma8_g - sigma8) <= abserr:
                     break
@@ -179,39 +150,14 @@ class CBaseEmulator:
                 raise CEmulatorFallbackError(
                     'sigma8 -> As iteration did not converge in %d steps: '
                     'sigma8(%s) = %.6f, target = %.6f.'
-                    % (maxiter, _stype, sigma8_g, sigma8))
+                    % (maxiter, solver, sigma8_g, sigma8))
             if self.verbose:
                 print('The As is set to %.6e (sigma8=%.6f) to match the input sigma8=%.6f.'%(cosmos['A']*1e-9, sigma8_g, sigma8)) 
         else:
             raise ValueError('Both As and sigma8 are None, please provide one of them at least.')
-        # Omeganu = cosmos['mnu']/93.14/cosmos['H0']/cosmos['H0'] * 1e4
-        ## check the parameter range for As
-        if checkbound:
-            for ikey in ['A']:
-                if np.any(cosmos[ikey] > self.param_limits[ikey][1]):
-                    if not fallback_to_camb:
-                        raise ValueError(r'Parameter out of range %ss1e9 = %.4f > %f.'
-                                         % (ikey, cosmos[ikey], self.param_limits[ikey][1]))
-                    else:
-                        if fallback_verbose:
-                            self._warn_fallback(
-                                'Parameter A*1e9 = %.4f out of range [%.4f, %.4f], '
-                                'falling back to CAMB.'
-                                % (cosmos[ikey], self.param_limits[ikey][0],
-                                   self.param_limits[ikey][1]))
-                        self._fallback_mode = True
-                elif np.any(cosmos[ikey] < self.param_limits[ikey][0]):
-                    if not fallback_to_camb:
-                        raise ValueError(r'Parameter out of range %ss1e9 = %.4f < %f.'
-                                         % (ikey, cosmos[ikey], self.param_limits[ikey][0]))
-                    else:
-                        if fallback_verbose:
-                            self._warn_fallback(
-                                'Parameter A*1e9 = %.4f out of range [%.4f, %.4f], '
-                                'falling back to CAMB.'
-                                % (cosmos[ikey], self.param_limits[ikey][0],
-                                   self.param_limits[ikey][1]))
-                        self._fallback_mode = True
+        self._fallback_mode = check_domain()
+        self._fallback_allowed = fallback_to_camb
+        self._fallback_verbose = fallback_verbose
         ### set the cosmology class
         self.Cosmo.set_cosmos(cosmos)
         ## into the cosmologies array only One cosmology each time
@@ -256,18 +202,13 @@ class CBaseEmulator:
     def _get_pcalc(self, z, kind='tot'):
         """Return (kcalc, P(k)) for the sigma_R integral at one redshift.
 
-        get_bias_mass asks for sigma 18 times per call but only a few distinct
-        (z, kind) pairs, and each miss costs 20 GP predictions plus a spline
-        fit, so this memo removes most of that. _sync_cosmologies drops it.
+        Cache each (z, kind) until the cosmology changes.
         """
         z = float(np.atleast_1d(z)[0])
         key = (kind, z)
         if key not in self._pcalc_cache:
             kcalc = np.logspace(-4.99, 1.99, 1000)
-            if kind == 'cb':
-                pcalc = self.Pkcblin.get_pkcbLin(z, kcalc)[0]
-            else:
-                pcalc = self.get_pklin(z, kcalc, Pcb=False, type='Emulator')[0]
+            pcalc = self.get_pklin(z, kcalc, Pcb=(kind == 'cb'))[0]
             self._pcalc_cache[key] = (kcalc, pcalc)
         return self._pcalc_cache[key]
 
@@ -277,17 +218,8 @@ class CBaseEmulator:
         '''
         ### normalize the cosmologies with the shape (1, n_params)
         self.ncosmo = NormCosmo(self.cosmologies, self.param_names, self.param_limits)
-        ### pass the cosmologies (normalized) to other class
-        self.Pkcblin.ncosmo         = self.ncosmo
-        self.Pknn_cblin.ncosmo      = self.ncosmo
-        
-        if self.neutrino_mass_split == 'single':
-            pass
-        elif self.neutrino_mass_split == 'degenerate':
-            self.Tkcblin.ncosmo     = self.ncosmo
-            self.Tkmmlin.ncosmo     = self.ncosmo
-        else:
-            raise ValueError('The neutrino_mass_split = %s is not supported yet.'%self.neutrino_mass_split)
+        self._solver_cache = {}
+        self._in_simulation_domain = bool(np.all((self.ncosmo >= 0) & (self.ncosmo <= 1)))
 
         # Clear cache state when cosmology changes
         self._fallback_mode      = False
@@ -295,21 +227,80 @@ class CBaseEmulator:
         self._camb_z_cache       = None
         self._cosmo_class_cache  = None
         self._pcalc_cache        = {}
+        self._wide_matter = None
 
-    def _get_cosmo_class_cache(self):
-        """Lazy-init CLASS cache. Computed on first use, reused thereafter."""
-        if self._cosmo_class_cache is None:
-            self._cosmo_class_cache = self.get_cosmo_class(kmax=100)
-        return self._cosmo_class_cache
+    def _wide_power(self, model, method, z, k, cb, split):
+        r"""Return wide :math:`P(k,z)` for comoving k in h/Mpc when eligible."""
+        if method != 'Emulator':
+            return None
+        if self._fallback_mode:
+            return self._solver_power(model, z, k, cb, split)
+        if self._wide_matter is None:
+            self._wide_matter = WideMatter(self.cosmologies[0])
+        z = check_z(self.zlists,z,verbose=self.verbose)
+        k = checkdata(self._wide_matter.k,k,dname='wavenumber',verbose=self.verbose)
+        return self._wide_matter.power(model,z,k,cb,self.neutrino_mass_split if split is None else split)
 
-    def _get_camb_results_guarded(self, z=None, non_linear=None, kmax=10):
+    def _nonlinear_kmax(self, k):
+        """Select the CAMB cutoff in inverse Mpc for input k in h/Mpc."""
+        required = float(np.max(k)) * self.Cosmo.h0
+        return 10. if required <= 10. else max(100., required)
+
+    def _solver_power(self, model, z, k, cb, split):
+        r"""CAMB :math:`P(k,z)` in (Mpc/h)^3 for comoving k in h/Mpc."""
+        split = self.neutrino_mass_split if split is None else split
+        if split not in ('single', 'degenerate'):
+            raise ValueError(f'Unsupported neutrino_mass_split {split!r}')
+        z = check_z(self.zlists, z, verbose=self.verbose)
+        prescription = 'takahashi' if model == 'halofit' else 'mead2020'
+        key = (prescription, split)
+        if k is None:
+            raise ValueError("Please provide the wavenumber.")
+        k = np.atleast_1d(k)
+        if not k.size or not np.all(np.isfinite(k) & (k > 0)):
+            raise ValueError('Wavenumbers must be finite and positive.')
+        # CAMB uses inverse Mpc, while the public interface uses h/Mpc.
+        required = float(k.max()) * self.Cosmo.h0
+        primary = prescription == 'mead2020' and split == self.neutrino_mass_split
+        results = self._camb_results_cache if primary else self._solver_cache.get(key)
+        if results is None or results.Params.Transfer.kmax < required:
+            kmax = self._nonlinear_kmax(k)
+            results = self._get_camb_results_guarded(
+                z=self.zlists[::-1], non_linear=prescription, kmax=kmax, neutrino_mass_split=split)
+            if primary:
+                self._camb_results_cache = results
+            else:
+                self._solver_cache[key] = results
+        var = 'delta_nonu' if cb and self.Cosmo.Omeganu else 'delta_tot'
+        return results.get_matter_power_interpolator(
+            nonlinear=model != 'linear', var1=var, var2=var,
+            hubble_units=True, k_hunit=True).P(z, np.atleast_1d(k))
+
+    def _transfer(self, model, z, k, cb):
+        r"""Dimensionless :math:`P_{N3}/P_{N1}` at comoving k in h/Mpc."""
+        n1 = self._wide_power(model, 'Emulator', z, k, cb, 'single')
+        n3 = self._wide_power(model, 'Emulator', z, k, cb, 'degenerate')
+        return n3 / n1
+
+    def _get_cosmo_class_cache(self, split=None, non_linear=None):
+        """Keep one CLASS instance matching the requested spectrum."""
+        if split is None:
+            split = self.neutrino_mass_split
+        key = (split, non_linear)
+        if self._cosmo_class_cache is None or self._cosmo_class_cache[0] != key:
+            solver = self.get_cosmo_class(kmax=100, non_linear=non_linear,
+                                          neutrino_mass_split=split)
+            self._cosmo_class_cache = (key, solver)
+        return self._cosmo_class_cache[1]
+
+    def _get_camb_results_guarded(self, z=None, non_linear=None, kmax=10, neutrino_mass_split=None):
         '''
         Run CAMB and translate any failure into CEmulatorFallbackError carrying
         the offending parameter set, so a sampler can reject the point instead of
         dying on a bare CAMBError.
         '''
         try:
-            return self.get_camb_results(z=z, non_linear=non_linear, kmax=kmax)
+            return self.get_camb_results(z=z, non_linear=non_linear, kmax=kmax, neutrino_mass_split=neutrino_mass_split)
         except Exception as e:
             _p = ', '.join('%s=%.6g' % (n, v)
                            for n, v in zip(self.param_names, self.cosmologies[0]))
@@ -388,23 +379,12 @@ class CBaseEmulator:
         if np.any(z > 3.0) or np.any(z < 0.0):
             self._warn_extrap('z', 'z=%s is outside the trained range [0, 3]; the linear '
                                    'P(k) spline extrapolates there (reported once).' % (z,))
-        # k = checkdata(self.Bkcb.klist, k, dname='wavenumber')
-
-        if self._fallback_mode:
-            if Pcb and (not np.isclose(self.Cosmo.Omeganu, 0, atol=1e-10)):
-                pkfunc = self._camb_results_cache.get_matter_power_interpolator(
-                    nonlinear=False, var1='delta_nonu', var2='delta_nonu',
-                    hubble_units=True, k_hunit=True)
-            else:
-                pkfunc = self._camb_results_cache.get_matter_power_interpolator(
-                    nonlinear=False, var1='delta_tot', var2='delta_tot',
-                    hubble_units=True, k_hunit=True)
-            pklin = pkfunc.P(z, k)
-            return pklin
-
+        wide = self._wide_power('linear',type,z,k,Pcb,neutrino_mass_split)
+        if wide is not None:
+            return wide
         if   type == 'CLASS':
             if cosmo_class is None:
-                cosmo_class = self._get_cosmo_class_cache()
+                cosmo_class = self._get_cosmo_class_cache(neutrino_mass_split)
             pklin = np.zeros((len(z), len(k)))
             if Pcb and (not np.isclose(self.Cosmo.Omeganu, 0, atol=1e-10)):
                 pkfunc = cosmo_class.pk_cb_lin
@@ -417,7 +397,7 @@ class CBaseEmulator:
         elif type == 'CAMB':
             if camb_results is None:
                 kmax = np.max(k)
-                camb_results = self.get_camb_results(z, kmax=kmax)
+                camb_results = self.get_camb_results(z, kmax=kmax, neutrino_mass_split=neutrino_mass_split)
             if Pcb and (not np.isclose(self.Cosmo.Omeganu, 0, atol=1e-10)): 
                 pkfunc = camb_results.get_matter_power_interpolator(nonlinear=False, 
                                                                     var1='delta_nonu', var2='delta_nonu',
@@ -427,64 +407,68 @@ class CBaseEmulator:
                                                                     var1='delta_tot', var2='delta_tot',
                                                                     hubble_units=True, k_hunit=True)
             pklin = pkfunc.P(z,k)
-        elif type == 'Emulator':
-            if Pcb:
-                pklin = self.Pkcblin.get_pkcbLin(z=z, k=k)
-            else:
-                pkcblin = self.Pkcblin.get_pkcbLin(z, k)
-                pknnlin = self.Pknn_cblin.get_pknn_cbLin(z, k) * pkcblin
-                fcb2M   = self.Cosmo.Omegacb / self.Cosmo.OmegaM
-                fnu2M   = self.Cosmo.Omeganu / self.Cosmo.OmegaM
-                pklin   = fcb2M*fcb2M*pkcblin + fnu2M*fnu2M*pknnlin \
-                        + 2*fcb2M*fnu2M*np.sqrt(pkcblin*pknnlin)
-            if neutrino_mass_split == 'single':
-                pklin = pklin
-            elif neutrino_mass_split == 'degenerate':
-                if Pcb:
-                    pklin = self.Tkcblin.get_Tkcblin(z=z, k=k) * pklin
-                else:
-                    pklin = self.Tkmmlin.get_Tkmmlin(z=z, k=k) * pklin
-            else:
-                raise ValueError('The neutrino_mass_split = %s is not supported yet.'%self.neutrino_mass_split)
         else:
             raise ValueError('Type %s not supported yet.'%type)
         return pklin
     
     def get_sigma_z(self, z=None, R=None, type='Emulator', cosmo_class=None, camb_results=None):
         '''
-        Get the sigma(z, R) of tot matter changing with the redshift.
-        
+        Get the sigma(z, R) of total matter changing with the redshift.
+
         Args:
             z : float, redshift
-            R : float, smoothing scale [Mpc/h]
+            R : float, comoving smoothing scale [Mpc/h]
             type : string, 'Emulator', 'CLASS' or 'CAMB' sigma
             cosmo_class : CLASS object, if type is 'CLASS', then you can provide the CLASS object directly to avoid the repeated calculation for CLASS.
             camb_results: CAMB results, if type is CAMB, then you can provide the CAMB object directly to avoid the repeated calculation for CAMB.
         Return:
-            float : sigma8 value with shape (len(z))
+            float or array : dimensionless rms fluctuation at comoving radius R
         '''
+        return self._sigma_z(z, R, type, cosmo_class, camb_results, kind='tot')
+
+    def get_sigma_cb_z(self, z=None, R=None, type='Emulator', cosmo_class=None, camb_results=None):
+        '''
+        Get the sigma_cb(z, R) of cold dark matter and baryons changing with the redshift.
+
+        Args:
+            z : float, redshift
+            R : float, comoving smoothing scale [Mpc/h]
+            type : string, 'Emulator', 'CLASS' or 'CAMB' sigma_cb for cdm + baryon components
+            cosmo_class : CLASS object, if type is 'CLASS', then you can provide the CLASS object directly to avoid the repeated calculation for CLASS.
+            camb_results: CAMB results, if type is CAMB, then you can provide the CAMB object directly to avoid the repeated calculation for CAMB.
+        Return:
+            float or array : dimensionless rms fluctuation at comoving radius R
+        '''
+        return self._sigma_z(z, R, type, cosmo_class, camb_results, kind='cb')
+
+    def _sigma_z(self, z, R, type, cosmo_class, camb_results, kind):
+        r"""Compute dimensionless :math:`\sigma(R,z)` for comoving R [Mpc/h].
+
+        .. math::
+            \sigma^2 = \int d\ln k\, k^3 P(k,z) W^2(kR)/(2\pi^2).
+        """
         if not isinstance(z, (float, int, np.integer)):
             raise ValueError('Only support one redshift now. Now z is %s.'%(builtins.type(z)))
-        # h0 = self.Cosmo.h0 ## if match the sigma8 there is no Cosmo object
         h0 = self.cosmologies[0][2]/100
+        var = 'delta_nonu' if kind == 'cb' else 'delta_tot'
 
-        if self._fallback_mode:
+        if self._fallback_mode and (type == 'Emulator' or (type == 'CAMB' and camb_results is None)):
             # CAMB nonlinear results have extra internal redshift sampling;
             # use the single-redshift object so z_indices=0 is the requested z.
-            _cr = self._get_camb_z_results(z)
-            sigma = _cr.get_sigmaR(R=R, z_indices=0, hubble_units=True,
-                                   var1='delta_tot', var2='delta_tot')
-            return sigma
+            results = self._get_camb_z_results(z)
+            return results.get_sigmaR(R=R, z_indices=0, hubble_units=True, var1=var, var2=var)
 
         if type == 'CLASS':
             if cosmo_class is None:
                 cosmo_class = self._get_cosmo_class_cache()
+            use_cb = kind == 'cb' and not np.isclose(self.Cosmo.Omeganu, 0, atol=1e-10)
+            method = "sigma_cb" if use_cb else "sigma"
             if np.isscalar(R):
-                sigma = cosmo_class.sigma(R/h0, z)
+                sigma = getattr(cosmo_class, method)(R/h0, z)
             else:
                 sigma = np.zeros(len(R))
                 for iR in range(len(R)):
-                    sigma[iR] = cosmo_class.sigma(R[iR]/h0, z)
+                    sigma[iR] = getattr(cosmo_class, method)(R[iR]/h0, z)
         elif type == 'CAMB':
             if camb_results is None:
                 camb_results = self.get_camb_results(z)
@@ -497,13 +481,13 @@ class CBaseEmulator:
                 else:
                     zind = np.where(cambzout==z)[0][0]
             sigma = camb_results.get_sigmaR(R=R, z_indices=zind, hubble_units=True,
-                                            var1='delta_tot', var2='delta_tot')
+                                            var1=var, var2=var)
         elif type == 'Emulator':
-            kcalc, pcalc = self._get_pcalc(z, kind='tot')
+            kcalc, pcalc = self._get_pcalc(z, kind=kind)
             klog     = np.log(kcalc)
             if np.isscalar(R):
                 W_R      = 3*(np.sin(kcalc*R) - kcalc*R*np.cos(kcalc*R))/(kcalc*R)**3
-                sigma    = np.sqrt(trapz(pcalc*W_R*W_R*kcalc*kcalc*kcalc/2/np.pi/np.pi, klog)) 
+                sigma    = np.sqrt(trapz(pcalc*W_R*W_R*kcalc*kcalc*kcalc/2/np.pi/np.pi, klog))
             else:
                 kr    = np.asarray(R, dtype=float)[:, None] * kcalc[None, :]
                 W_R   = 3*(np.sin(kr) - kr*np.cos(kr))/kr**3
@@ -512,78 +496,7 @@ class CBaseEmulator:
         else:
             raise ValueError('Type %s not supported yet.'%type)
         return sigma
-    
-    def get_sigma_cb_z(self, z=None, R=None, type='Emulator', cosmo_class=None, camb_results=None):
-        '''
-        Get the sigma_cb(z, R) of tot matter changing with the redshift.
-        
-        Args:
-            z : float, redshift
-            R : float, smoothing scale [Mpc/h]
-            type : string, 'Emulator', 'CLASS' or 'CAMB' sigma_cb for cdm + baryon components
-            cosmo_class : CLASS object, if type is 'CLASS', then you can provide the CLASS object directly to avoid the repeated calculation for CLASS.
-            camb_results: CAMB results, if type is CAMB, then you can provide the CAMB object directly to avoid the repeated calculation for CAMB.
-        Return:
-            float : sigma8 value with shape (len(z))
-        '''
-        if not isinstance(z, (float, int, np.integer)):
-            raise ValueError('Only support one redshift now. Now z is %s.'%(builtins.type(z)))
-        # h0 = self.Cosmo.h0
-        h0 = self.cosmologies[0][2]/100
 
-        if self._fallback_mode:
-            # CAMB nonlinear results have extra internal redshift sampling;
-            # use the single-redshift object so z_indices=0 is the requested z.
-            _cr = self._get_camb_z_results(z)
-            sigma_cb = _cr.get_sigmaR(R=R, z_indices=0, hubble_units=True,
-                                      var1='delta_nonu', var2='delta_nonu')
-            return sigma_cb
-
-        if type == 'CLASS':
-            if cosmo_class is None:
-                cosmo_class = self._get_cosmo_class_cache()
-            if np.isclose(self.Cosmo.Omeganu, 0, atol=1e-10):
-                if np.isscalar(R):
-                    sigma_cb = cosmo_class.sigma(R/h0, z)
-                else:
-                    sigma_cb = np.zeros(len(R))
-                    for iR in range(len(R)):
-                        sigma_cb[iR] = cosmo_class.sigma(R[iR]/h0, z)
-            else:
-                if np.isscalar(R):
-                    sigma_cb = cosmo_class.sigma_cb(R/h0, z)
-                else:
-                    sigma_cb = np.zeros(len(R))
-                    for iR in range(len(R)):
-                        sigma_cb[iR] = cosmo_class.sigma_cb(R[iR]/h0, z) 
-        elif type == 'CAMB':
-            if camb_results is None:
-                camb_results = self.get_camb_results(z)
-                zind = 0
-            else:
-                cambzout = np.array(camb_results.transfer_redshifts)
-                if z not in cambzout:
-                    camb_results = self.get_camb_results(z)
-                    zind = 0
-                else:
-                    zind = np.where(cambzout==z)[0][0]
-            sigma_cb = camb_results.get_sigmaR(R=R, z_indices=zind, hubble_units=True,
-                                               var1='delta_nonu', var2='delta_nonu')
-        elif type == 'Emulator':
-            kcalc, pcalc = self._get_pcalc(z, kind='cb')
-            klog     = np.log(kcalc)
-            if np.isscalar(R):
-                W_R      = 3*(np.sin(kcalc*R) - kcalc*R*np.cos(kcalc*R))/(kcalc*R)**3
-                sigma_cb = np.sqrt(trapz(pcalc*W_R*W_R*kcalc*kcalc*kcalc/2/np.pi/np.pi, klog)) 
-            else:
-                kr       = np.asarray(R, dtype=float)[:, None] * kcalc[None, :]
-                W_R      = 3*(np.sin(kr) - kr*np.cos(kr))/kr**3
-                rows     = pcalc*W_R*W_R*kcalc*kcalc*kcalc/2/np.pi/np.pi
-                sigma_cb = np.sqrt(trapz(rows, klog, axis=1))
-        else:
-            raise ValueError('Type %s not supported yet.'%type)
-        return sigma_cb
-    
     def get_sigma8(self, type='Emulator', cosmo_class=None, camb_results=None):
         '''
         Get the sigma8 of tot matter.
@@ -611,46 +524,26 @@ class Tkmm_CEmulator(CBaseEmulator):
     '''
     The matter power spectrum transformation from Nncdm=1 to Nncdm=3 emulator class.
     '''
+    _wide_domain = True
+
     def __init__(self, verbose=False, neutrino_mass_split='degenerate'):
         super().__init__(verbose, neutrino_mass_split)
-        self.Tkcbhalofit    = Tkcbhalofit_gp(verbose=verbose)
-        self.Tkmmhalofit    = Tkmmhalofit_gp(verbose=verbose)
-        self.Tkcbhmcode2020 = Tkcbhmcode2020_gp(verbose=verbose)
-        self.Tkmmhmcode2020 = Tkmmhmcode2020_gp(verbose=verbose)
-    
-    def _sync_cosmologies(self):
-        '''
-        Sync the cosmologies for all objects with the cosmology class.
-        '''
-        super()._sync_cosmologies()
-        self.Tkcbhalofit.ncosmo    = self.ncosmo
-        self.Tkmmhalofit.ncosmo    = self.ncosmo
-        self.Tkcbhmcode2020.ncosmo = self.ncosmo
-        self.Tkmmhmcode2020.ncosmo = self.ncosmo
-    
+
     def get_Tk(self, z=None, k=None, Pcb=False, Tk_type='linear'):
-        z = check_z(self.zlists,     z, verbose=self.verbose) 
-        if Tk_type == 'linear':
-            if Pcb:
-                return self.Tkcblin.get_Tkcblin(z=z, k=k)
-            else:
-                return self.Tkmmlin.get_Tkmmlin(z=z, k=k)
-        elif Tk_type == 'halofit':
-            if Pcb:
-                return self.Tkcbhalofit.get_Tkcbhalofit(z=z, k=k)
-            else:
-                return self.Tkmmhalofit.get_Tkmmhalofit(z=z, k=k)
-        elif Tk_type == 'hmcode2020':
-            if Pcb:
-                return self.Tkcbhmcode2020.get_Tkcbhmcode2020(z=z, k=k)
-            else:
-                return self.Tkmmhmcode2020.get_Tkmmhmcode2020(z=z, k=k)
+        r"""Return :math:`P_{N3}/P_{N1}` at redshift z and comoving k [h/Mpc]."""
+        models = {'linear': 'linear', 'halofit': 'halofit', 'hmcode2020': 'hmcode'}
+        if Tk_type not in models:
+            raise ValueError(f'Unsupported Tk_type {Tk_type!r}')
+        return self._transfer(models[Tk_type], z, k, Pcb)
+
         
 ####### class for the matter power spectrum emulator
 class Pkmm_CEmulator(CBaseEmulator):
     '''
     The matter power spectrum emulator class.
     '''
+    _wide_domain = True
+
     def __init__(self, verbose=False, neutrino_mass_split='single'):
         '''
         Initialize the matter power spectrum emulator class.
@@ -660,16 +553,9 @@ class Pkmm_CEmulator(CBaseEmulator):
         '''
         super().__init__(verbose=verbose, neutrino_mass_split=neutrino_mass_split)
         self.Bkcb_halofit    = Bkcb_halofit_gp(verbose=verbose) 
-        self.Bkcb_lin2hmcode = Bkcb_lin2hmcode_gp(verbose=verbose)
+        self.Pknn_cblin = Pknn_cbLin_gp(verbose=verbose)
         self.Bkcb_hmcode2020 = Bkcb_hmcode2020_gp(verbose=verbose)
-        if self.neutrino_mass_split == 'single':
-            pass
-        elif self.neutrino_mass_split == 'degenerate':
-            self.Tkcbhmcode2020 = Tkcbhmcode2020_gp(verbose=verbose)
-            self.Tkmmhmcode2020 = Tkmmhmcode2020_gp(verbose=verbose)
-        else:
-            raise ValueError('The neutrino_mass_split = %s is not supported yet.'%self.neutrino_mass_split)
-    
+
     def _sync_cosmologies(self):
         '''
         Sync the cosmologies for all objects with the cosmology class.
@@ -677,16 +563,9 @@ class Pkmm_CEmulator(CBaseEmulator):
         super()._sync_cosmologies()
         ##### pass the cosmologies (normalized) to other class
         self.Bkcb_halofit.ncosmo    = self.ncosmo
-        self.Bkcb_lin2hmcode.ncosmo = self.ncosmo
+        self.Pknn_cblin.ncosmo = self.ncosmo
         self.Bkcb_hmcode2020.ncosmo = self.ncosmo
-        if self.neutrino_mass_split == 'single':
-            pass
-        elif self.neutrino_mass_split == 'degenerate':
-            self.Tkcbhmcode2020.ncosmo = self.ncosmo
-            self.Tkmmhmcode2020.ncosmo = self.ncosmo
-        else:
-            raise ValueError('The neutrino_mass_split = %s is not supported yet.'%self.neutrino_mass_split)
-        
+
     def _get_Pcurv(self, k=None):
         As = self.Cosmo.As
         ns = self.Cosmo.ns
@@ -696,6 +575,22 @@ class Pkmm_CEmulator(CBaseEmulator):
         return Pcurv(k)
     
     def get_pkhalofit(self, z=None, k=None, Pcb=False, lintype='Emulator', cosmo_class=None, camb_results=None, neutrino_mass_split=None):
+        r"""Return the Halofit matter power spectrum.
+
+        .. math::
+            P_{\mathrm{HF}}(k,z) = B_{\mathrm{HF}}(k,z) P_{\mathrm{L}}(k,z).
+
+        Wavenumbers are in h/Mpc and spectra in (Mpc/h)^3. Public arguments
+        retain their existing meaning.
+        """
+        wide = self._wide_power('halofit',lintype,z,k,Pcb,neutrino_mass_split)
+        if wide is not None:
+            return wide
+        return self._compute_pkhalofit(
+            z=z, k=k, Pcb=Pcb, lintype=lintype, cosmo_class=cosmo_class,
+            camb_results=camb_results, neutrino_mass_split=neutrino_mass_split)
+
+    def _compute_pkhalofit(self, z=None, k=None, Pcb=False, lintype='Emulator', cosmo_class=None, camb_results=None, neutrino_mass_split=None):
         '''
         Get the halofit power spectrum. [only Nncdm=1]
        
@@ -717,22 +612,6 @@ class Pkmm_CEmulator(CBaseEmulator):
         if neutrino_mass_split is None:
             neutrino_mass_split = self.neutrino_mass_split
         z = check_z(self.zlists,     z, verbose=self.verbose)
-
-        if self._fallback_mode:
-            # NOTE: cached CAMB results use 'mead2020' (HMCODE2020), not 'takahashi' (halofit).
-            # For a strictly correct halofit, CAMB would need to be recomputed on-the-fly.
-            # In practice, HMCODE2020 is an improved version of halofit and is an acceptable
-            # approximation for fallback purposes.
-            if Pcb and (not np.isclose(self.Cosmo.Omeganu, 0, atol=1e-10)):
-                pkfunc = self._camb_results_cache.get_matter_power_interpolator(
-                    nonlinear=True, var1='delta_nonu', var2='delta_nonu',
-                    hubble_units=True, k_hunit=True)
-            else:
-                pkfunc = self._camb_results_cache.get_matter_power_interpolator(
-                    nonlinear=True, var1='delta_tot', var2='delta_tot',
-                    hubble_units=True, k_hunit=True)
-            pkhalofit = pkfunc.P(z, k)
-            return pkhalofit
 
         if  lintype == 'Emulator':
             if Pcb:
@@ -775,7 +654,7 @@ class Pkmm_CEmulator(CBaseEmulator):
                                           an, bn, cn, gamman, alphan, betan, mun, nun, h0)
         elif lintype == 'CLASS':
             if cosmo_class is None:
-                cosmo_class = self._get_cosmo_class_cache()
+                cosmo_class = self._get_cosmo_class_cache(neutrino_mass_split, 'halofit')
             if (Pcb) and (not np.isclose(self.Cosmo.Omeganu, 0, atol=1e-10)):
                 pkfunc = cosmo_class.pk_cb
             else:
@@ -787,7 +666,9 @@ class Pkmm_CEmulator(CBaseEmulator):
                                           for ik in list(k)])
         elif lintype == 'CAMB':
             if camb_results is None:
-                camb_results = self.get_camb_results(z, non_linear='takahashi', neutrino_mass_split=neutrino_mass_split)
+                camb_results = self.get_camb_results(
+                    z, non_linear='takahashi', kmax=self._nonlinear_kmax(k),
+                    neutrino_mass_split=neutrino_mass_split)
             if Pcb and (not np.isclose(self.Cosmo.Omeganu, 0, atol=1e-10)): 
                 pkfunc = camb_results.get_matter_power_interpolator(nonlinear=True, 
                                                                     var1='delta_nonu', var2='delta_nonu',
@@ -816,43 +697,20 @@ class Pkmm_CEmulator(CBaseEmulator):
         Return:
             array-like : linear power spectrum with shape (len(z), len(k))
         '''
+        wide = self._wide_power('hmcode',lintype,z,k,Pcb,neutrino_mass_split)
+        if wide is not None:
+            return wide
         if neutrino_mass_split is None:
             neutrino_mass_split = self.neutrino_mass_split
         z = check_z(self.zlists,     z, verbose=self.verbose)
 
-        if self._fallback_mode:
-            if Pcb and (not np.isclose(self.Cosmo.Omeganu, 0, atol=1e-10)):
-                pkfunc = self._camb_results_cache.get_matter_power_interpolator(
-                    nonlinear=True, var1='delta_nonu', var2='delta_nonu',
-                    hubble_units=True, k_hunit=True)
-            else:
-                pkfunc = self._camb_results_cache.get_matter_power_interpolator(
-                    nonlinear=True, var1='delta_tot', var2='delta_tot',
-                    hubble_units=True, k_hunit=True)
-            pkhmcode = pkfunc.P(z, k)
-            return pkhmcode
-
-        if  lintype == 'Emulator':
-            if Pcb or np.isclose(self.Cosmo.Omeganu, 0, atol=1e-10):
-                Bkcbhmcode = self.Bkcb_lin2hmcode.get_Bk(z, k)
-                ## get the linear power spectrum for cb
-                ## we only emulate the lin2hmcode for the cb power spectrum with Nncdm=1
-                pkcblin = self.get_pklin(z, k, Pcb=True, type=lintype, cosmo_class=cosmo_class, camb_results=camb_results, neutrino_mass_split='single')
-                pkhmcode = pkcblin * Bkcbhmcode
-                if neutrino_mass_split == "single":
-                    pkhmcode = pkhmcode
-                elif neutrino_mass_split == 'degenerate':
-                    pkhmcode = self.Tkcbhmcode2020.get_Tkcbhmcode2020(z=z, k=k) * pkhmcode
-                else:
-                    raise ValueError('The neutrino_mass_split = %s is not supported yet.'%neutrino_mass_split)                    
-            else:
-                raise ValueError('Only support the cb power spectrum [Pcb=True] now.')
-            
-        elif lintype == 'CLASS':
+        if lintype == 'CLASS':
             raise ValueError('CLASS does not support the HMCODE2020 yet.')
         elif lintype == 'CAMB':
             if camb_results is None:
-                camb_results = self.get_camb_results(z, non_linear='mead2020', neutrino_mass_split=neutrino_mass_split)
+                camb_results = self.get_camb_results(
+                    z, non_linear='mead2020', kmax=self._nonlinear_kmax(k),
+                    neutrino_mass_split=neutrino_mass_split)
             if Pcb and (not np.isclose(self.Cosmo.Omeganu, 0, atol=1e-10)): 
                 pkfunc = camb_results.get_matter_power_interpolator(nonlinear=True, 
                                                                     var1='delta_nonu', var2='delta_nonu',
@@ -892,19 +750,14 @@ class Pkmm_CEmulator(CBaseEmulator):
             neutrino_mass_split = self.neutrino_mass_split
         z = check_z(self.zlists,     z, verbose=self.verbose)
 
-        if self._fallback_mode:
-            if Pcb and (not np.isclose(self.Cosmo.Omeganu, 0, atol=1e-10)):
-                pkfunc = self._camb_results_cache.get_matter_power_interpolator(
-                    nonlinear=True, var1='delta_nonu', var2='delta_nonu',
-                    hubble_units=True, k_hunit=True)
-            else:
-                pkfunc = self._camb_results_cache.get_matter_power_interpolator(
-                    nonlinear=True, var1='delta_tot', var2='delta_tot',
-                    hubble_units=True, k_hunit=True)
-            pknl = pkfunc.P(z, k)
-            if neutrino_mass_split == 'degenerate':
-                pknl = self.Tkmmhmcode2020.get_Tkmmhmcode2020(z=z, k=k) * pknl
-            return pknl
+        if nltype not in ('halofit', 'hmcode2020'):
+            raise ValueError(f"nltype {nltype!r} not supported yet; use 'halofit' or 'hmcode2020'.")
+        if self._fallback_mode or not self._in_simulation_domain:
+            if not self._fallback_allowed:
+                raise ValueError('Parameter out of range for the simulation correction.')
+            if self._fallback_verbose:
+                self._warn_fallback('Outside simulation calibration; falling back to CAMB.')
+            return self._solver_power(nltype, z, k, Pcb, neutrino_mass_split)
 
         k = checkdata(self.Bkcb_hmcode2020.klist, k, dname='wavenumber', verbose=self.verbose)
         if np.any(k > 10.0):
@@ -912,13 +765,7 @@ class Pkmm_CEmulator(CBaseEmulator):
                                    'ratio is extrapolated in log-log (reported once).'
                               % (np.max(k),))
         ## get the nonlinear transfer for Pcb
-        if nltype == 'halofit':
-            Bkpred = self.Bkcb_halofit.get_Bk(z, k)
-        elif nltype == 'hmcode2020':
-            Bkpred = self.Bkcb_hmcode2020.get_Bk(z, k)
-        else:
-            raise ValueError("nltype %r not supported yet; use 'halofit' or "
-                             "'hmcode2020'." % (nltype,))
+        Bkpred = (self.Bkcb_halofit if nltype == 'halofit' else self.Bkcb_hmcode2020).get_Bk(z, k)
         if Pcb or np.isclose(self.Cosmo.Omeganu, 0, atol=1e-10):
             if nltype == 'halofit':
                 ## for consistency, we use the cb halofit power spectrum only from my Emulator for the nonlinear emulation
@@ -931,7 +778,7 @@ class Pkmm_CEmulator(CBaseEmulator):
             if neutrino_mass_split == 'single':
                 pknl = pknl
             elif neutrino_mass_split == 'degenerate':
-                pknl = self.Tkcbhmcode2020.get_Tkcbhmcode2020(z=z, k=k) * pknl
+                pknl *= self._transfer(nltype if nltype == 'halofit' else 'hmcode', z, k, True)
             else:
                 raise ValueError('The neutrino_mass_split = %s is not supported yet.'%neutrino_mass_split)
             
@@ -941,7 +788,7 @@ class Pkmm_CEmulator(CBaseEmulator):
             if lintype == 'CLASS':
                 if nltype == 'halofit':
                     if (cosmo_class is None):
-                        cosmo_class = self._get_cosmo_class_cache()  # not use class halofit
+                        cosmo_class = self._get_cosmo_class_cache('single')
                     ## for consistency, we use the cb halofit power spectrum only from my Emulator for the nonlinear emulation
                     pkcblin  = self.get_pkhalofit(z, k, Pcb=True, lintype='Emulator', cosmo_class=cosmo_class, neutrino_mass_split='single')
                 elif nltype == 'hmcode2020':
@@ -969,12 +816,16 @@ class Pkmm_CEmulator(CBaseEmulator):
                     if (camb_results is None):
                         # halofit below is always taken from the emulator, so what
                         # we need here is the CAMB object for the neutrino term
-                        camb_results = self.get_camb_results(z, non_linear='takahashi')
+                        camb_results = self.get_camb_results(
+                            z, non_linear='takahashi', kmax=self._nonlinear_kmax(k),
+                            neutrino_mass_split='single')
                     ## for consistency, we use the cb halofit power spectrum only from my Emulator for the nonlinear emulation
                     pkcblin  = self.get_pkhalofit(z, k, Pcb=True, lintype='Emulator', camb_results=camb_results, neutrino_mass_split='single')
                 elif nltype == 'hmcode2020':
                     if (camb_results is None):
-                        camb_results = self.get_camb_results(z, non_linear='mead2020')
+                        camb_results = self.get_camb_results(
+                            z, non_linear='mead2020', kmax=self._nonlinear_kmax(k),
+                            neutrino_mass_split='single')
                     pkcblin = self.get_pkHMCODE2020(z, k, Pcb=True, lintype=lintype, camb_results=camb_results, neutrino_mass_split='single')
                 pkcbnl = pkcblin * Bkpred
                 if not np.isclose(self.Cosmo.Omeganu, 0, atol=1e-10):
@@ -990,7 +841,8 @@ class Pkmm_CEmulator(CBaseEmulator):
                     pkcblin = self.get_pkHMCODE2020(z, k, Pcb=True, lintype=lintype, neutrino_mass_split='single')
                 pkcbnl = pkcblin * Bkpred
                 if not np.isclose(self.Cosmo.Omeganu, 0, atol=1e-10):
-                    pknnlin = self.Pknn_cblin.get_pknn_cbLin(z, k) * pkcblin
+                    linear_cb = self.get_pklin(z, k, Pcb=True, neutrino_mass_split='single')
+                    pknnlin = self.Pknn_cblin.get_pknn_cbLin(z, k) * linear_cb
                     pknl    = fcb2M*fcb2M*pkcbnl  \
                             + fnu2M*fnu2M*pknnlin \
                             + 2*fcb2M*fnu2M*np.sqrt(pkcbnl*pknnlin)
@@ -1003,7 +855,7 @@ class Pkmm_CEmulator(CBaseEmulator):
             if neutrino_mass_split == 'single':
                 pknl = pknl
             elif neutrino_mass_split == 'degenerate':
-                pknl = self.Tkmmhmcode2020.get_Tkmmhmcode2020(z=z, k=k) * pknl
+                pknl *= self._transfer(nltype if nltype == 'halofit' else 'hmcode', z, k, False)
             else:
                 raise ValueError('The neutrino_mass_split = %s is not supported yet.'%neutrino_mass_split)                        
         return pknl
@@ -1069,6 +921,9 @@ class Ximm_CEmulator(CBaseEmulator):
         self.pkemu.cosmologies = self.cosmologies
         self.pkemu.Cosmo       = self.Cosmo
         self.pkemu._sync_cosmologies()
+        self.pkemu._fallback_allowed = self._fallback_allowed
+        self.pkemu._fallback_verbose = self._fallback_verbose
+        self.pkemu._fallback_mode = not supports(self.cosmologies[0]) and self._fallback_allowed
     
     def get_ximmlinear(self, z=None, r=None, Pcb=True, neutrino_mass_split=None):
         '''
@@ -1089,7 +944,7 @@ class Ximm_CEmulator(CBaseEmulator):
         p0 = self.pkemu.get_pklin(z=z, k=k0, Pcb=Pcb, type='Emulator', neutrino_mass_split=neutrino_mass_split)
         kfft = np.logspace(-5, 5, 1024)
         pfft = 10**interp1d(np.log10(k0), np.log10(p0), 
-                            kind='cubic', fill_value='extrapolate')(np.log10(kfft))
+                            kind='slinear', fill_value='extrapolate')(np.log10(kfft))
         ximmlinear = np.zeros((len(z), len(r)))
         for iz in range(len(z)):
             r0, xi0 = P2xi(kfft, pfft[iz], 0)
@@ -2170,10 +2025,10 @@ class Xihh_CEmulator(HMF_CEmulator): #, Pkmm_CEmulator
             for im in M2[~valid2]:
                 self._warn_zero_density('get_xihh_mass(M2)', im, z[iz])
              
-            xihhpp = self.Xihh.get_xihh(z=z[iz], r=r, lgden1=lgden1p, lgden2=lgden2p)[:,:,0]
-            xihhmm = self.Xihh.get_xihh(z=z[iz], r=r, lgden1=lgden1m, lgden2=lgden2m)[:,:,0]
-            xihhpm = self.Xihh.get_xihh(z=z[iz], r=r, lgden1=lgden1p, lgden2=lgden2m)[:,:,0]
-            xihhmp = self.Xihh.get_xihh(z=z[iz], r=r, lgden1=lgden1m, lgden2=lgden2p)[:,:,0]
+            xihhpp = self.Xihh._raw_xihh(z=z[iz], r=r, lgden1=lgden1p, lgden2=lgden2p)[:,:,0]
+            xihhmm = self.Xihh._raw_xihh(z=z[iz], r=r, lgden1=lgden1m, lgden2=lgden2m)[:,:,0]
+            xihhpm = self.Xihh._raw_xihh(z=z[iz], r=r, lgden1=lgden1p, lgden2=lgden2m)[:,:,0]
+            xihhmp = self.Xihh._raw_xihh(z=z[iz], r=r, lgden1=lgden1m, lgden2=lgden2p)[:,:,0]
             denpp  = den1p[iz][valid1,None] * den2p[iz][None,valid2] # shape (len(M1), len(M2))
             denmm  = den1m[iz][valid1,None] * den2m[iz][None,valid2]
             denpm  = den1p[iz][valid1,None] * den2m[iz][None,valid2]
@@ -2187,6 +2042,8 @@ class Xihh_CEmulator(HMF_CEmulator): #, Pkmm_CEmulator
             xi_dire[:,:,iz][np.ix_(valid1,valid2)] = np.where(
                 okm[:,:,None], numer / denom_safe[:,:,None],
                 xi_tree_rev[np.ix_(valid1,valid2)][:,:,iz]) # shape (len(M1), len(M2), len(r))
+        # Threshold clipping before differencing introduces discontinuous mass derivatives.
+        self.Xihh.apply_exclusion(xi_dire, r)
         xi_dire = xi_dire[::-1,::-1,:,:] # back to original order, since den decrease with M increase
         
         rswitch = 40.0 # Mpc/h
@@ -2889,6 +2746,8 @@ class GalaxyEmulator(Xihm_CEmulator):
         z : float or array_like
             Redshift(s)
         pimax : float or None, default=100.0
+            Finite projections use 1000 uniform Simpson samples. Increasing
+            the limit coarsens the sampling and can affect small rp.
             Maximum LOS integration distance in Mpc/h.
             ``None`` uses FFTLog (infinite projection).
 

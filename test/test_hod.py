@@ -534,6 +534,11 @@ class TestGalaxyLensing(unittest.TestCase):
                 r = np.atleast_1d(r)
                 return np.tile(np.exp(-r / 10.0) / r, (len(np.atleast_1d(z)), 1))
 
+            def get_pklin(self, z, k, Pcb=True):
+                # Fourier pair of exp(-r / 10) / r.
+                power = 4.0 * np.pi / (np.atleast_1d(k)**2 + 0.01)
+                return np.tile(power, (len(np.atleast_1d(z)), 1))
+
         class MockXihm:
             class BrhmRockstarM200m:
                 @staticmethod
@@ -686,6 +691,11 @@ class TestWpPimax(unittest.TestCase):
             def get_ximmlinear(self, z, r, Pcb=True):
                 r = np.atleast_1d(r)
                 return np.tile(np.exp(-r / 10.0) / r, (len(np.atleast_1d(z)), 1))
+
+            def get_pklin(self, z, k, Pcb=True):
+                # Fourier pair of exp(-r / 10) / r.
+                power = 4.0 * np.pi / (np.atleast_1d(k)**2 + 0.01)
+                return np.tile(power, (len(np.atleast_1d(z)), 1))
 
         class MockXihm:
             class BrhmRockstarM200m:
