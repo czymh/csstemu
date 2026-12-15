@@ -22,6 +22,7 @@ For small GP predictions, set `MKL_NUM_THREADS=1`, `OMP_NUM_THREADS=1` and
 | `GalaxyEmulator.ipynb` | HOD, galaxy correlations, wp and DeltaSigma | None |
 | `Cell.ipynb` | Convergence C_ell for a source plane or source distribution | None |
 | `SpectralEquivalence.ipynb` | Auxiliary dark-energy models and amplitude matching | CAMB, CLASS |
+| `example_matter_power.py` | Shared wide-domain linear, Halofit and HMCode2020 predictions | None |
 | `example_hod_usage.py` | Executable HOD examples, including lensing components | None |
 
 Run the script from the repository root with

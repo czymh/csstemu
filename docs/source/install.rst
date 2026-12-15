@@ -12,8 +12,8 @@ for the stable version, or
 .. code-block:: console
 
    $ git clone https://github.com/czymh/csstemu
-   $ git checkout dev
    $ cd csstemu
+   $ git checkout dev
    $ pip install .
 
 for the development version to use the latest function.

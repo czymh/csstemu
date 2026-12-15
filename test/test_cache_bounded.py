@@ -28,7 +28,7 @@ warnings.simplefilter('default')
 emu = Pkmm_CEmulator(verbose=False)
 
 # First out-of-bounds step emits the (single) warning
-emu.set_cosmos(Omegab=0.049, Omegac=0.42, H0=67.0, As=2.0e-9,
+emu.set_cosmos(Omegab=0.049, Omegac=0.25, H0=92.0, As=2.0e-9,
                fallback_verbose=True)
 assert emu._fallback_mode
 assert emu._fallback_warned
@@ -37,7 +37,7 @@ n_registry_first = len(getattr(Emod, '__warningregistry__', {}))
 
 # Later steps use different out-of-bounds values but must not warn again
 for i in range(1, 3):
-    emu.set_cosmos(Omegab=0.049, Omegac=0.42 + 0.004 * i, H0=67.0,
+    emu.set_cosmos(Omegab=0.049, Omegac=0.25, H0=92.0+i,
                    As=2.0e-9, fallback_verbose=True)
     assert emu._fallback_mode
 
@@ -55,7 +55,7 @@ print()
 print('=== Test 2: fallback_verbose=False ===')
 emu2 = Pkmm_CEmulator(verbose=False)
 n_before = len(getattr(Emod, '__warningregistry__', {}))
-emu2.set_cosmos(Omegab=0.049, Omegac=0.45, H0=67.0, As=2.0e-9,
+emu2.set_cosmos(Omegab=0.049, Omegac=0.25, H0=92.0, As=2.0e-9,
                 fallback_verbose=False)
 assert emu2._fallback_mode
 assert not emu2._fallback_warned

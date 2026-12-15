@@ -4,6 +4,42 @@ All notable changes to CEmulator will be documented in this file.
 
 ---
 
+## [Unreleased]
+
+## [2.3.0] - 2026-12-15
+
+### Added
+
+- Ship frozen wide-domain networks for linear spectra, Halofit, HMCode2020
+  and N3/N1 conversion with NumPy and SciPy inference.
+- Add a runnable matter-power example and refresh the regression reference
+  for the accepted 2.3.0 model outputs.
+
+### Changed
+
+- Refit both simulation corrections against their respective wide-domain
+  N1 cb baseline spectra. Use the linear cb spectrum for the neutrino term.
+- Interpolate directly for neutrino masses between 0 and 0.06 eV. This
+  interval has no separate accuracy guarantee.
+
+- Use one wide-domain linear prediction for linear, Halofit and HMCode2020
+  spectra, their N3/N1 ratios and the physical sigma integrals. Keep the
+  narrow neutrino ratio and simulation calibrations for corrected spectra.
+- Skip nonlinear neutrino conversion networks at zero mass.
+- Apply halo exclusion after mass differencing. The direct threshold
+  correlation keeps its original exclusion rule.
+
+### Fixed
+
+- Reduce low-k ringing in galaxy–matter power by adding the linear bias
+  term analytically and transforming the zero-padded residual with FFTLog.
+- Expand the CAMB transfer range for high-wavenumber requests and forward
+  the requested massive-neutrino split for explicit linear CAMB calls.
+- Match the cached CLASS solver to the requested neutrino split and enable
+  nonlinear corrections for explicit CLASS Halofit calls.
+- Respect explicit CLASS and supplied CAMB results for sigma calculations
+  outside the emulator domain.
+
 ## [2.2.0] - 2026-11-25
 
 ### Added

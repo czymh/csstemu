@@ -11,7 +11,6 @@ class Bkcbbase_gp:
         self.emunamestr    = ''
         self.n_sample      = 129
         self.NormBeforeGP  = True
-        self.kmax100       = False
         self._load_data()
    
     def _load_data(self):
@@ -20,14 +19,8 @@ class Bkcbbase_gp:
             print('Using %d training samples.'%self.n_sample)
         self.X_train = cosmoNormLarge[:self.n_sample,:]
         ### load karr
-        if self.kmax100:
-            self.klist = np.load(data_path + 'karr_kmax100.npy')
-        else:
-            self.klist = np.load(data_path + 'karr_nb_Nmesh3072.npy')
-            kcut = 10.01
-            ind = self.klist<=kcut
-            self.klist = self.klist[ind] 
-        ### load the PCA transformation matrix
+        k = np.load(data_path + 'karr_nb_Nmesh3072.npy')
+        self.klist = k[k <= 10.01]
         allsavedata = np.load(data_path + "%s.npz"%self.emunamestr, allow_pickle=True)
         self._PCA_mean       = allsavedata['pca_data'][0,:]
         self._PCA_components = allsavedata['pca_data'][1:,:]
@@ -64,10 +57,7 @@ class Bkcbbase_gp:
         if self.NormBeforeGP:
             Bkpred = self.coeffSS.inverse_transform(Bkpred.reshape(1,-1))[0]
         ## PCA inverse transform
-        if self.emunamestr[:2] == "lg":
-            Bkpred = 10**((Bkpred @ self._PCA_components) + self._PCA_mean)
-        else:   
-            Bkpred = ((Bkpred @ self._PCA_components) + self._PCA_mean)
+        Bkpred = Bkpred @ self._PCA_components + self._PCA_mean
         Bkpred = Bkpred.reshape(len(self.zlists), len(self.klist))
         Bkpred = Bkpred[::-1,:]
         Bkout  = np.zeros((len(z), len(k)))
@@ -84,7 +74,6 @@ class Bkcb_halofit_gp(Bkcbbase_gp):
         self.n_sample      = 129
         self.nvec          = 20
         self.NormBeforeGP  = True
-        self.kmax100       = False
         self._load_data()
 
     def get_Bk(self, z=None, k=None):
@@ -103,7 +92,6 @@ class Bkcb_hmcode2020_gp(Bkcbbase_gp):
         self.n_sample      = 129
         self.nvec          = 20
         self.NormBeforeGP  = True
-        self.kmax100       = False
         self._load_data()
 
     def get_Bk(self, z=None, k=None):
@@ -113,24 +101,4 @@ class Bkcb_hmcode2020_gp(Bkcbbase_gp):
         z : float or array-like, redshift
         k : float or array-like, wavenumber [h/Mpc]
         ''' 
-        return super().get_data(z=z, k=k) 
-    
-### Transfer function from Pklin to Pkhmcode
-class Bkcb_lin2hmcode_gp(Bkcbbase_gp):
-    def __init__(self, verbose=False):
-        self.verbose       = verbose
-        self.emunamestr    = 'lgBk_lin2hmcode2020'
-        self.n_sample      = 513
-        self.nvec          = 20
-        self.NormBeforeGP  = True
-        self.kmax100       = True
-        self._load_data()
-
-    def get_Bk(self, z=None, k=None):
-        '''
-        Get the matter power spectrum B(k) at redshift z and wavenumber k.
-        Bk is defined as the ratio between HMCODE and linear power spectrum.
-        z : float or array-like, redshift
-        k : float or array-like, wavenumber [h/Mpc]
-        ''' 
-        return super().get_data(z=z, k=k)  
+        return super().get_data(z=z, k=k)

@@ -48,7 +48,7 @@ check('the array object is reused', p1 is p2)
 k3, p3 = e._get_pcalc(0.5, kind='tot')
 check('the cb and tot grids are kept apart', p3 is not p1)
 
-fresh = e.Pkcblin.get_pkcbLin(0.5, np.logspace(-4.99, 1.99, 1000))[0]
+fresh = e.get_pklin(0.5, np.logspace(-4.99, 1.99, 1000), Pcb=True)[0]
 check('the memoized grid equals a fresh computation', np.array_equal(p1, fresh))
 
 print()
